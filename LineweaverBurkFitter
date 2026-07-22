@@ -1,0 +1,136 @@
+import numpy as np
+
+def read_measurements():
+    """
+    Prebere poljubno število meritev s tipkovnice.
+    Format na vrstico:
+        path_length_mm  substrate_conc  epsilon  slope
+    Prazna vrstica -> konec vnosa.
+    """
+    print("Vnesi podatke za meritve v obliki:")
+    print("kiveta(mm)  [S]  epsilon  naklon")
+    print("Primer:")
+    print("1  0.063  1310  0.002179")
+    print("Pritisni Enter na prazni vrstici za konec.\n")
+
+    path_lengths = []
+    subs_concs = []
+    epsilons = []
+    slopes = []
+
+    while True:
+        line = input("Vnos (ali Enter za konec): ").strip()
+        if not line:
+            break
+        parts = line.split()
+        if len(parts) != 4:
+            print("Napaka: potrebuješ 4 vrednosti na vrstico (kiveta [mm], [S], epsilon, naklon). Poskusi znova.")
+            continue
+        try:
+            path_mm = float(parts[0])
+            subs = float(parts[1])
+            eps = float(parts[2])
+            slope = float(parts[3])
+        except ValueError:
+            print("Napaka: vse vrednosti morajo biti števila. Poskusi znova.")
+            continue
+
+        path_lengths.append(path_mm)
+        subs_concs.append(subs)
+        epsilons.append(eps)
+        slopes.append(slope)
+
+    if len(subs_concs) < 3:
+        raise ValueError("Potrebujem vsaj 3 meritve za Lineweaver-Burk analizo.")
+
+    return np.array(path_lengths), np.array(subs_concs), np.array(epsilons), np.array(slopes)
+
+
+def compute_initial_rates(path_mm, subs_conc, epsilon, slopes):
+    """
+    Izračun hitrosti iz naklonov absorbance.
+    Predpostavka:
+        pot (cm) = path_mm / 10
+        v = (naklon) / (epsilon * pot)
+    Vrne: hitrosti v istih časovnih enotah, kot so nakloni (npr. per minuto).
+    """
+    path_cm = path_mm / 10.0  # mm -> cm
+    # Če imaš vedno isto epsilon, bo numpy to lepo obravnaval (ali pa epsilon kot polje).
+    rates = slopes / (epsilon * path_cm)
+    return rates
+
+
+def lineweaver_burk(subs_conc, rates):
+    """
+    Lineweaver-Burk fit:
+        1/v = (Km/Vmax) * (1/[S]) + (1/Vmax)
+    Linearna regresija:
+        x = 1/[S], y = 1/v
+        y = a*x + b
+        Km = a/b
+        Vmax = 1/b
+    """
+    # odstranimo meritev, kjer je hitrost 0 ali [S] = 0
+    mask = (rates > 0) & (subs_conc > 0)
+    if np.sum(mask) < 3:
+        raise ValueError("Po filtriranju potrebujem vsaj 3 veljavne točke za fit.")
+
+    s = subs_conc[mask]
+    v = rates[mask]
+
+    x = 1.0 / s
+    y = 1.0 / v
+
+    # linearna regresija (najmanjši kvadrati)
+    A = np.vstack([x, np.ones_like(x)]).T
+    a, b = np.linalg.lstsq(A, y, rcond=None)[0]
+
+    Km = a / b
+    Vmax = 1.0 / b
+
+    return Km, Vmax, x, y, a, b
+
+
+def main():
+    print("=== Lineweaver-Burk analiza (Km in Vmax) ===\n")
+
+    # 1) preberi meritve
+    path_mm, subs_conc, epsilons, slopes = read_measurements()
+
+    # 2) izračunaj hitrosti
+    # Če je epsilon pri vseh enak, ga lahko vzameš kot epsilons[0],
+    # sicer se izračun naredi elementno.
+    rates = compute_initial_rates(path_mm, subs_conc, epsilons, slopes)
+
+    print("\nIzračunane hitrosti (v 'konc. enotah'/čas):")
+    for s, v in zip(subs_conc, rates):
+        print(f"[S] = {s:g} -> v = {v:.6g}")
+
+    # 3) Lineweaver-Burk fit
+    Km, Vmax, x, y, a, b = lineweaver_burk(subs_conc, rates)
+
+    print("\n=== Rezultati Lineweaver-Burk ===")
+    print(f"Km   = {Km:.6g} (v istih enotah, kot [S])")
+    print(f"Vmax = {Vmax:.6g} (v istih enotah, kot v)")
+
+    print("\nLinearni fit (1/v = a * 1/[S] + b):")
+    print(f"a (Km/Vmax) = {a:.6g}")
+    print(f"b (1/Vmax)  = {b:.6g}")
+
+    # Opcijsko: shrani surove podatke za graf (npr. CSV)
+    save = input("\nShranim podatke v 'lineweaver_data.csv'? (y/n): ").strip().lower()
+    if save == "y":
+        import csv
+        with open("lineweaver_data.csv", "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["S", "v", "1/S", "1/v"])
+            for s_val, v_val in zip(subs_conc, rates):
+                if s_val > 0 and v_val > 0:
+                    writer.writerow([s_val, v_val, 1.0/s_val, 1.0/v_val])
+        print("Podatki shranjeni v lineweaver_data.csv")
+
+    print("\nAnaliza končana.")
+
+
+if __name__ == "__main__":
+    main()
