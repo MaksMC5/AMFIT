@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+=========================================================
+  PROGRAM ZA ANALIZO KINETIČNIH MEHANIZMOV (17 ODE)
+  "BASIC" VERZIJA - POPRAVLJENO FITANJE BREZ LINEARNEGA POBEGA
+=========================================================
+
+Ključne izboljšave glede na prejšnjo verzijo:
+
+1) SIGNAL JE FIZIKALNO PRAVILEN
+  signal(t) = baseline + alpha * (S0 - S(t))
+  S(t) je substrat iz ODE (prvi state).
+
+2) ODSTRANITEV DEGENERACIJE (baseline, alpha, beta) Z LINEARNO REGRESIJO
+  baseline/alpha/(beta) se NE fitajo nelinearno.
+  Za vsak predlog ODE parametrov:
+     - simuliramo S(t) (+ sec, če obstaja),
+     - sestavimo X = [1, (S0 - S(t)), sec],
+     - izračunamo theta = argmin ||X theta - y||^2 (LLS),
+     - residual = y_pred - y_data.
+
+3) S0_EFF NI PROST PARAMETER BREZ NADZORA
+  S0_eff je omejen ozko okoli vnesenega S0 (±S0_REL_BOUNDS).
+
+4) MULTI-START + VEČSTOPENJSKI FIT
+  - stage 1: robust loss (soft_l1),
+  - stage 2: linear loss,
+  - nekaj restartov iz najboljšega.
+
+5) SOLVER STABILNOST
+  - LSODA (stiff/non-stiff)
+=========================================================
+"""
+
+import os
+import time
+import math
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple, Any
+
+from scipy.integrate import solve_ivp
+from scipy.optimize import least_squares
+
+import tkinter as tk
+from tkinter import filedialog
+
+warnings.filterwarnings("ignore")
+
+
+# =========================================================
+# 0) KONFIGURACIJA
+# =========================================================
+
+# --- Eksperimentalne privzete vrednosti
+DEFAULT_S0 = 1000.0   # uM
+DEFAULT_E0 = 0.05     # uM
+
+# --- ODE solver
+IVP_METHOD = "LSODA"
+IVP_RTOL = 1e-8
+IVP_ATOL = 1e-10
+
+# --- Fit nastavitve
+MAX_NFEV_STAGE1 = 700
+MAX_NFEV_STAGE2 = 700
+MAX_NFEV_RESTART = 700
+
+LOSS_STAGE1 = "soft_l1"
+F_SCALE_STAGE1 = 0.05
+
+LOSS_STAGE2 = "linear"
+F_SCALE_STAGE2 = 1.0
+
+XTOL = 1e-6
+FTOL = 1e-6
+GTOL = 1e-6
+
+# --- Multi-start
+N_STARTS = 6                 # koliko različnih naključnih startov na model
+RANDOM_SEED = 12345           # reproducibilnost
+LOG_PERTURB_SIGMA = 0.8       # večja => več razpršitve startov
+
+# --- Restart refinement (ponovi "best -> refine" nekajkrat)
+N_RESTARTS = 2
+
+# --- S0_eff: ozka meja okoli S0 (ključ!)
+#     npr. 0.05 => ±5%
+S0_REL_BOUNDS = 0.05
+
+# --- Varnostna absolutna meja (če je S0 zelo majhen)
+S0_ABS_MIN = 1e-18
+
+# --- Stabilnost simulacije / numerična zaščita
+CLIP_STATE_NONNEG = True
+BIG_FAIL = 1e6
+
+# --- Izbira koliko točk za začetni naklon (za grobo inicializacijo)
+SLOPE_NPTS = 25
+
+# --- Izhod
+PLOTS_SUBDIR = "plots"
+SAVE_DPI = 150
+
+
+# =========================================================
+# 1) I/O: branje TXT in CSV
+# =========================================================
+def read_xy_file(path: str) -> Tuple[np.ndarray, np.ndarray]:
+   """
+   Prebere:
+   - TXT: 2 stolpca (t, y)
+   - CSV: poskusi , ; \t in poišče prva dva numerična stolpca
+
+   Vrne:
+     t_sorted, y_sorted (float)
+   """
+   ext = os.path.splitext(path)[1].lower()
+
+   if ext == ".txt":
+       df = pd.read_csv(path, sep=None, engine="python", header=None)
+       if df.shape[1] < 2:
+           raise ValueError("TXT datoteka mora imeti vsaj 2 stolpca (t, y).")
+
+       t = pd.to_numeric(df.iloc[:, 0], errors="coerce")
+       y = pd.to_numeric(df.iloc[:, 1], errors="coerce")
+       mask = t.notna() & y.notna()
+       t = t[mask].astype(float).values
+       y = y[mask].astype(float).values
+
+       idx = np.argsort(t)
+       return t[idx], y[idx]
+
+   if ext == ".csv":
+       last_err = None
+       df = None
+       for sep in [",", ";", "\t"]:
+           try:
+               tmp = pd.read_csv(path, sep=sep, engine="python")
+               if tmp.shape[1] >= 2:
+                   df = tmp
+                   break
+           except Exception as e:
+               last_err = e
+
+       if df is None:
+           raise ValueError(f"CSV ni bilo mogoče prebrati (zadnja napaka: {last_err})")
+
+       num_df = df.apply(pd.to_numeric, errors="coerce")
+
+       valid_cols = []
+       for col in num_df.columns:
+           if num_df[col].notna().sum() > 10:
+               valid_cols.append(col)
+
+       if len(valid_cols) < 2:
+           raise ValueError("CSV ne vsebuje vsaj dveh numeričnih stolpcev za (t, y).")
+
+       t = num_df[valid_cols[0]]
+       y = num_df[valid_cols[1]]
+       mask = t.notna() & y.notna()
+       t = t[mask].astype(float).values
+       y = y[mask].astype(float).values
+
+       idx = np.argsort(t)
+       return t[idx], y[idx]
+
+   raise ValueError("Podprte so samo .txt in .csv datoteke.")
+
+
+# =========================================================
+# 2) POMOŽNE FUNKCIJE
+# =========================================================
+def safe_pos(x: np.ndarray) -> np.ndarray:
+   return np.maximum(x, 0.0)
+
+def safe_scalar_pos(x: float) -> float:
+   return float(x) if x > 0 else 0.0
+
+def robust_initial_slope(t: np.ndarray, y: np.ndarray, npts: int = SLOPE_NPTS) -> float:
+   """
+   Groba ocena začetnega naklona dy/dt iz prvih npts točk z linearno regresijo.
+   """
+   n = len(t)
+   m = min(max(5, npts), n)
+   tt = t[:m]
+   yy = y[:m]
+   if np.allclose(tt.max(), tt.min()):
+       return 0.0
+   A = np.vstack([tt, np.ones_like(tt)]).T
+   coef, *_ = np.linalg.lstsq(A, yy, rcond=None)
+   slope = float(coef[0])
+   return slope
+
+def fit_quality(y_true: np.ndarray, y_pred: np.ndarray, n_params: int) -> Tuple[float, float, float, float]:
+   """
+   R2, SSR, AIC, AICc (z SSR in n parametri)
+   """
+   resid = y_true - y_pred
+   ssr = float(np.sum(resid**2))
+   sst = float(np.sum((y_true - np.mean(y_true))**2))
+   r2 = 1.0 - ssr/sst if sst > 0 else 0.0
+
+   n = len(y_true)
+   k = int(n_params)
+   aic = n*np.log(ssr/n + 1e-12) + 2*k
+   aicc = aic + (2*k*(k+1))/((n - k - 1) + 1e-12)
+   return r2, ssr, aic, aicc
+
+def ensure_dir(path: str) -> None:
+   os.makedirs(path, exist_ok=True)
+
+def plot_fit_with_residuals(
+   t: np.ndarray,
+   y_data: np.ndarray,
+   y_fit: np.ndarray,
+   model_id: int,
+   model_name: str,
+   info_txt: str,
+   out_png: str
+) -> None:
+   fig, ax = plt.subplots(2, 1, figsize=(10, 9), sharex=True,
+                          gridspec_kw={"height_ratios": [3, 1]})
+
+   ax[0].plot(t, y_data, "k.", markersize=3, alpha=0.5, label="Data")
+   ax[0].plot(t, y_fit, "r-", lw=2, label="Fit")
+   ax[0].set_title(f"Model {model_id}: {model_name}")
+   ax[0].set_ylabel("Signal")
+   ax[0].legend()
+
+   resid = y_data - y_fit
+   ax[1].plot(t, resid, ".", markersize=3)
+   ax[1].axhline(0, color="black", lw=1)
+   ax[1].set_xlabel("Time")
+   ax[1].set_ylabel("Residuals")
+
+   ax[0].text(
+       0.02, 0.98, info_txt, transform=ax[0].transAxes,
+       ha="left", va="top", fontsize=10,
+       bbox=dict(facecolor="white", alpha=0.85, edgecolor="0.8")
+   )
+
+   plt.tight_layout()
+   plt.savefig(out_png, dpi=SAVE_DPI)
+   plt.close()
+
+
+# =========================================================
+# 3) MODEL DEFINICIJE (17 ODE modelov)
+# =========================================================
+
+@dataclass
+class ModelDef:
+   id: int
+   name: str
+   params: List[str]
+   p0: List[float]
+   ode: Callable[[float, List[float], np.ndarray, float], List[float]]
+   y0: Callable[[float, float], List[float]]
+   has_secondary: bool = False
+   secondary_index: Optional[int] = None
+
+
+def get_model_definitions() -> List[ModelDef]:
+   models: List[ModelDef] = []
+
+   # -----------------------------------------------------
+   # Model 1: Michaelis-Menten (S, ES, P)
+   # -----------------------------------------------------
+   def ode1(t, y, p, E0):
+       S, ES, P = y
+       k1, km1, k2 = p
+       if CLIP_STATE_NONNEG:
+           S = max(S, 0.0); ES = max(ES, 0.0)
+
+       E = max(E0 - ES, 0.0)
+       v_bind = k1 * E * S
+       v_diss = km1 * ES
+       v_cat  = k2 * ES
+
+       dS  = -v_bind + v_diss
+       dES =  v_bind - v_diss - v_cat
+       dP  =  v_cat
+       return [dS, dES, dP]
+
+   models.append(ModelDef(
+       id=1, name="Michaelis-Menten",
+       params=["k1","k-1","k2"],
+       p0=[10,10,20],
+       y0=lambda S0_eff, E0: [S0_eff, 0.0, 0.0],
+       ode=ode1
+   ))
+
+   # -----------------------------------------------------
+   # Model 2: Substratna inhibicija (S, ES, P, ESS)
+   # -----------------------------------------------------
+   def ode2(t, y, p, E0):
+       S, ES, P, ESS = y
+       k1, km1, k2, k3, km3 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); ESS=max(ESS,0.0)
+
+       E = max(E0 - ES - ESS, 0.0)
+       v_bind  = k1*E*S
+       v_diss  = km1*ES
+       v_cat   = k2*ES
+       v_inh_f = k3*ES*S
+       v_inh_r = km3*ESS
+
+       dS   = -v_bind + v_diss - v_inh_f + v_inh_r
+       dES  =  v_bind - v_diss - v_cat - v_inh_f + v_inh_r
+       dP   =  v_cat
+       dESS =  v_inh_f - v_inh_r
+       return [dS,dES,dP,dESS]
+
+   models.append(ModelDef(
+       id=2, name="Substratna Inhibicija",
+       params=["k1","k-1","k2","k3","k-3"],
+       p0=[10,10,20,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0],
+       ode=ode2
+   ))
+
+   # -----------------------------------------------------
+   # Model 3: Dva encima (DualE) (S, E1S, P, E2S)
+   # -----------------------------------------------------
+   def ode3(t, y, p, E0):
+       S, E1S, P, E2S = y
+       k1, km1, k2, k3, km3, k4 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); E1S=max(E1S,0.0); E2S=max(E2S,0.0)
+
+       E1_tot = E0/2.0
+       E2_tot = E0/2.0
+       E1 = max(E1_tot - E1S, 0.0)
+       E2 = max(E2_tot - E2S, 0.0)
+
+       v1_bind = k1*E1*S
+       v1_diss = km1*E1S
+       v1_cat  = k2*E1S
+
+       v2_bind = k3*E2*S
+       v2_diss = km3*E2S
+       v2_cat  = k4*E2S
+
+       dS   = -(v1_bind+v2_bind) + (v1_diss+v2_diss)
+       dE1S =  v1_bind - v1_diss - v1_cat
+       dP   =  v1_cat + v2_cat
+       dE2S =  v2_bind - v2_diss - v2_cat
+       return [dS,dE1S,dP,dE2S]
+
+   models.append(ModelDef(
+       id=3, name="Dva encima (DualE)",
+       params=["k1","k-1","k2","k3","k-3","k4"],
+       p0=[10,10,20,5,5,10],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0],
+       ode=ode3
+   ))
+
+   # -----------------------------------------------------
+   # Model 4: Razpad Produkta (Spontan) (S, ES, P, Pdeg)
+   # secondary = Pdeg
+   # -----------------------------------------------------
+   def ode4(t, y, p, E0):
+       S, ES, P, Pdeg = y
+       k1, km1, k2, kPD = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0)
+
+       E = max(E0 - ES, 0.0)
+       v_bind = k1*E*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+       v_deg  = kPD*P
+
+       dS    = -v_bind + v_diss
+       dES   =  v_bind - v_diss - v_cat
+       dP    =  v_cat - v_deg
+       dPdeg =  v_deg
+       return [dS,dES,dP,dPdeg]
+
+   models.append(ModelDef(
+       id=4, name="Razpad Produkta (Spontan)",
+       params=["k1","k-1","k2","kPD"],
+       p0=[10,10,20,0.001],
+       has_secondary=True,
+       secondary_index=3,
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0],
+       ode=ode4
+   ))
+
+   # -----------------------------------------------------
+   # Model 5: Produktna inhibicija (S, ES, P, EP)
+   # -----------------------------------------------------
+   def ode5(t, y, p, E0):
+       S, ES, P, EP = y
+       k1, km1, k2, kP1, kPm1 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); EP=max(EP,0.0)
+
+       E = max(E0 - ES - EP, 0.0)
+
+       v_bind = k1*E*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+
+       vP_f   = kP1*E*P
+       vP_r   = kPm1*EP
+
+       dS  = -v_bind + v_diss
+       dES =  v_bind - v_diss - v_cat
+       dP  =  v_cat - vP_f + vP_r
+       dEP =  vP_f - vP_r
+       return [dS,dES,dP,dEP]
+
+   models.append(ModelDef(
+       id=5, name="Produktna Inhibicija",
+       params=["k1","k-1","k2","kP1","kP-1"],
+       p0=[10,10,20,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0],
+       ode=ode5
+   ))
+
+   # -----------------------------------------------------
+   # Model 6: DualE + ProdInh (S, E1S, P, E2S, E1P, E2P)
+   # -----------------------------------------------------
+   def ode6(t, y, p, E0):
+       S, E1S, P, E2S, E1P, E2P = y
+       k1, km1, k2, k3, km3, k4, kP1, kPm1, kP2, kPm2 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); E1S=max(E1S,0.0); E2S=max(E2S,0.0)
+           P=max(P,0.0); E1P=max(E1P,0.0); E2P=max(E2P,0.0)
+
+       E1_tot = E0/2.0
+       E2_tot = E0/2.0
+       E1 = max(E1_tot - E1S - E1P, 0.0)
+       E2 = max(E2_tot - E2S - E2P, 0.0)
+
+       v1_bind = k1*E1*S
+       v1_diss = km1*E1S
+       v1_cat  = k2*E1S
+
+       v2_bind = k3*E2*S
+       v2_diss = km3*E2S
+       v2_cat  = k4*E2S
+
+       vP1_f = kP1*E1*P
+       vP1_r = kPm1*E1P
+
+       vP2_f = kP2*E2*P
+       vP2_r = kPm2*E2P
+
+       dS   = -(v1_bind+v2_bind) + (v1_diss+v2_diss)
+       dE1S =  v1_bind - v1_diss - v1_cat
+       dE2S =  v2_bind - v2_diss - v2_cat
+       dP   = (v1_cat+v2_cat) - (vP1_f+vP2_f) + (vP1_r+vP2_r)
+       dE1P =  vP1_f - vP1_r
+       dE2P =  vP2_f - vP2_r
+       return [dS,dE1S,dP,dE2S,dE1P,dE2P]
+
+   models.append(ModelDef(
+       id=6, name="DualE + ProdInh",
+       params=["k1","k-1","k2","k3","k-3","k4","kP1","kP-1","kP2","kP-2"],
+       p0=[10,10,20,5,5,10,0.01,0.01,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0,0.0],
+       ode=ode6
+   ))
+
+   # -----------------------------------------------------
+   # Model 7: SubInh + ProdInh (S, ES, P, ESS, EP)
+   # -----------------------------------------------------
+   def ode7(t, y, p, E0):
+       S, ES, P, ESS, EP = y
+       k1, km1, k2, k3, km3, kP1, kPm1 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); ESS=max(ESS,0.0); EP=max(EP,0.0)
+
+       E = max(E0 - ES - ESS - EP, 0.0)
+
+       v_bind = k1*E*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+
+       v_inh_f = k3*ES*S
+       v_inh_r = km3*ESS
+
+       vP_f = kP1*E*P
+       vP_r = kPm1*EP
+
+       dS   = -v_bind + v_diss - v_inh_f + v_inh_r
+       dES  =  v_bind - v_diss - v_cat - v_inh_f + v_inh_r
+       dP   =  v_cat - vP_f + vP_r
+       dESS =  v_inh_f - v_inh_r
+       dEP  =  vP_f - vP_r
+       return [dS,dES,dP,dESS,dEP]
+
+   models.append(ModelDef(
+       id=7, name="SubInh + ProdInh",
+       params=["k1","k-1","k2","k3","k-3","kP1","kP-1"],
+       p0=[10,10,20,0.01,0.01,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0],
+       ode=ode7
+   ))
+
+   # -----------------------------------------------------
+   # Model 8: SubInh + ProdDecay (S, ES, P, ESS, Pdeg) secondary=Pdeg
+   # -----------------------------------------------------
+   def ode8(t, y, p, E0):
+       S, ES, P, ESS, Pdeg = y
+       k1, km1, k2, k3, km3, kPD = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); ESS=max(ESS,0.0)
+
+       E = max(E0 - ES - ESS, 0.0)
+
+       v_bind  = k1*E*S
+       v_diss  = km1*ES
+       v_cat   = k2*ES
+
+       v_inh_f = k3*ES*S
+       v_inh_r = km3*ESS
+
+       v_deg   = kPD*P
+
+       dS    = -v_bind + v_diss - v_inh_f + v_inh_r
+       dES   =  v_bind - v_diss - v_cat - v_inh_f + v_inh_r
+       dP    =  v_cat - v_deg
+       dESS  =  v_inh_f - v_inh_r
+       dPdeg =  v_deg
+       return [dS,dES,dP,dESS,dPdeg]
+
+   models.append(ModelDef(
+       id=8, name="SubInh + ProdDecay",
+       params=["k1","k-1","k2","k3","k-3","kPD"],
+       p0=[10,10,20,0.01,0.01,0.001],
+       has_secondary=True,
+       secondary_index=4,
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0],
+       ode=ode8
+   ))
+
+   # -----------------------------------------------------
+   # Model 9: DualE + ProdDecay (S, E1S, P, E2S, Pdeg) secondary=Pdeg
+   # -----------------------------------------------------
+   def ode9(t, y, p, E0):
+       S, E1S, P, E2S, Pdeg = y
+       k1, km1, k2, k3, km3, k4, kPD = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); E1S=max(E1S,0.0); P=max(P,0.0); E2S=max(E2S,0.0)
+
+       E1_tot = E0/2.0
+       E2_tot = E0/2.0
+       E1 = max(E1_tot - E1S, 0.0)
+       E2 = max(E2_tot - E2S, 0.0)
+
+       v1_bind = k1*E1*S
+       v1_diss = km1*E1S
+       v1_cat  = k2*E1S
+
+       v2_bind = k3*E2*S
+       v2_diss = km3*E2S
+       v2_cat  = k4*E2S
+
+       v_deg   = kPD*P
+
+       dS    = -(v1_bind+v2_bind) + (v1_diss+v2_diss)
+       dE1S  =  v1_bind - v1_diss - v1_cat
+       dP    = (v1_cat+v2_cat) - v_deg
+       dE2S  =  v2_bind - v2_diss - v2_cat
+       dPdeg =  v_deg
+       return [dS,dE1S,dP,dE2S,dPdeg]
+
+   models.append(ModelDef(
+       id=9, name="DualE + ProdDecay",
+       params=["k1","k-1","k2","k3","k-3","k4","kPD"],
+       p0=[10,10,20,5,5,10,0.001],
+       has_secondary=True,
+       secondary_index=4,
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0],
+       ode=ode9
+   ))
+
+   # -----------------------------------------------------
+   # Model 10: DualE + SubInh (S, E1S, P, E2S, E1SS, E2SS)
+   # -----------------------------------------------------
+   def ode10(t, y, p, E0):
+       S, E1S, P, E2S, E1SS, E2SS = y
+       k1, km1, k2, k3, km3, k4, k5, km5, k6, km6 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); E1S=max(E1S,0.0); P=max(P,0.0); E2S=max(E2S,0.0)
+           E1SS=max(E1SS,0.0); E2SS=max(E2SS,0.0)
+
+       E1_tot = E0/2.0
+       E2_tot = E0/2.0
+       E1 = max(E1_tot - E1S - E1SS, 0.0)
+       E2 = max(E2_tot - E2S - E2SS, 0.0)
+
+       v1_bind = k1*E1*S
+       v1_diss = km1*E1S
+       v1_cat  = k2*E1S
+
+       v2_bind = k3*E2*S
+       v2_diss = km3*E2S
+       v2_cat  = k4*E2S
+
+       v1_inh_f = k5*E1S*S
+       v1_inh_r = km5*E1SS
+
+       v2_inh_f = k6*E2S*S
+       v2_inh_r = km6*E2SS
+
+       dS    = -(v1_bind+v2_bind) + (v1_diss+v2_diss) - (v1_inh_f+v2_inh_f) + (v1_inh_r+v2_inh_r)
+       dE1S  =  v1_bind - v1_diss - v1_cat - v1_inh_f + v1_inh_r
+       dP    =  v1_cat + v2_cat
+       dE2S  =  v2_bind - v2_diss - v2_cat - v2_inh_f + v2_inh_r
+       dE1SS =  v1_inh_f - v1_inh_r
+       dE2SS =  v2_inh_f - v2_inh_r
+       return [dS,dE1S,dP,dE2S,dE1SS,dE2SS]
+
+   models.append(ModelDef(
+       id=10, name="DualE + SubInh",
+       params=["k1","k-1","k2","k3","k-3","k4","k5","k-5","k6","k-6"],
+       p0=[10,10,20,5,5,10,0.01,0.01,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0,0.0],
+       ode=ode10
+   ))
+
+   # -----------------------------------------------------
+   # Model 11: MM + Inaktivacija (S, ES, P, Eact)
+   # -----------------------------------------------------
+   def ode11(t, y, p, E0):
+       S, ES, P, Eact = y
+       k1, km1, k2, kInact = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); Eact=max(Eact,0.0)
+
+       E_free = max(Eact - ES, 0.0)
+
+       v_bind = k1*E_free*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+       v_inact = kInact*E_free
+
+       dS    = -v_bind + v_diss
+       dES   =  v_bind - v_diss - v_cat
+       dP    =  v_cat
+       dEact = -v_inact
+       return [dS,dES,dP,dEact]
+
+   models.append(ModelDef(
+       id=11, name="MM + Inaktivacija",
+       params=["k1","k-1","k2","kInact"],
+       p0=[10,10,20,0.001],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,E0],
+       ode=ode11
+   ))
+
+   # -----------------------------------------------------
+   # Model 12: ProdInh + ProdDecay (S, ES, P, EP, Pdeg) secondary=Pdeg
+   # -----------------------------------------------------
+   def ode12(t, y, p, E0):
+       S, ES, P, EP, Pdeg = y
+       k1, km1, k2, kP1, kPm1, kPD = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); EP=max(EP,0.0)
+
+       E = max(E0 - ES - EP, 0.0)
+
+       v_bind = k1*E*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+
+       vP_f   = kP1*E*P
+       vP_r   = kPm1*EP
+
+       v_deg  = kPD*P
+
+       dS    = -v_bind + v_diss
+       dES   =  v_bind - v_diss - v_cat
+       dP    =  v_cat - vP_f + vP_r - v_deg
+       dEP   =  vP_f - vP_r
+       dPdeg =  v_deg
+       return [dS,dES,dP,dEP,dPdeg]
+
+   models.append(ModelDef(
+       id=12, name="ProdInh + ProdDecay",
+       params=["k1","k-1","k2","kP1","kP-1","kPD"],
+       p0=[10,10,20,0.01,0.01,0.001],
+       has_secondary=True,
+       secondary_index=4,
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0],
+       ode=ode12
+   ))
+
+   # -----------------------------------------------------
+   # Model 13: DualE + SubInh2 (S, E1S, P, E2S, E2SS)
+   # -----------------------------------------------------
+   def ode13(t, y, p, E0):
+       S, E1S, P, E2S, E2SS = y
+       k1, km1, k2, k3, km3, k4, k5, km5 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); E1S=max(E1S,0.0); P=max(P,0.0); E2S=max(E2S,0.0); E2SS=max(E2SS,0.0)
+
+       E1_tot = E0/2.0
+       E2_tot = E0/2.0
+       E1 = max(E1_tot - E1S, 0.0)
+       E2 = max(E2_tot - E2S - E2SS, 0.0)
+
+       v1_bind = k1*E1*S
+       v1_diss = km1*E1S
+       v1_cat  = k2*E1S
+
+       v2_bind = k3*E2*S
+       v2_diss = km3*E2S
+       v2_cat  = k4*E2S
+
+       v2_inh_f = k5*E2S*S
+       v2_inh_r = km5*E2SS
+
+       dS    = -(v1_bind+v2_bind) + (v1_diss+v2_diss) - v2_inh_f + v2_inh_r
+       dE1S  =  v1_bind - v1_diss - v1_cat
+       dP    =  v1_cat + v2_cat
+       dE2S  =  v2_bind - v2_diss - v2_cat - v2_inh_f + v2_inh_r
+       dE2SS =  v2_inh_f - v2_inh_r
+       return [dS,dE1S,dP,dE2S,dE2SS]
+
+   models.append(ModelDef(
+       id=13, name="DualE + SubInh2",
+       params=["k1","k-1","k2","k3","k-3","k4","k5","k-5"],
+       p0=[10,10,20,5,5,10,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0],
+       ode=ode13
+   ))
+
+   # -----------------------------------------------------
+   # Model 14: Encimski Razpad (Cycle) (S, E1S, P, E2P, P2) secondary=P2
+   # -----------------------------------------------------
+   def ode14(t, y, p, E0):
+       S, E1S, P, E2P, P2 = y
+       k1, km1, k2, k3, km3, k4 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); E1S=max(E1S,0.0); P=max(P,0.0); E2P=max(E2P,0.0)
+
+       E1_tot = E0
+       E2_tot = E0/5.0
+       E1 = max(E1_tot - E1S, 0.0)
+       E2 = max(E2_tot - E2P, 0.0)
+
+       v1_bind = k1*E1*S
+       v1_diss = km1*E1S
+       v1_cat  = k2*E1S
+
+       v2_bind = k3*E2*P
+       v2_diss = km3*E2P
+       v2_cat  = k4*E2P
+
+       dS   = -v1_bind + v1_diss
+       dE1S =  v1_bind - v1_diss - v1_cat
+       dP   =  v1_cat - v2_bind + v2_diss
+       dE2P =  v2_bind - v2_diss - v2_cat
+       dP2  =  v2_cat
+       return [dS,dE1S,dP,dE2P,dP2]
+
+   models.append(ModelDef(
+       id=14, name="Encimski Razpad (Cycle)",
+       params=["k1","k-1","k2","k3","k-3","k4"],
+       p0=[10,10,20,5,5,10],
+       has_secondary=True,
+       secondary_index=4,
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,0.0],
+       ode=ode14
+   ))
+
+   # -----------------------------------------------------
+   # Model 15: Reverzibilna MM (S, ES, P)
+   # -----------------------------------------------------
+   def ode15(t, y, p, E0):
+       S, ES, P = y
+       k1, km1, k2, kP1, kPm1 = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0)
+
+       E = max(E0 - ES, 0.0)
+
+       v_bind = k1*E*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+
+       vP_f = kP1*E*P
+       vP_r = kPm1*ES
+
+       dS  = -v_bind + v_diss
+       dES =  v_bind - v_diss - v_cat + vP_f - vP_r
+       dP  =  v_cat - vP_f + vP_r
+       return [dS,dES,dP]
+
+   models.append(ModelDef(
+       id=15, name="Reverzibilna MM",
+       params=["k1","k-1","k2","kP1","kP-1"],
+       p0=[10,10,20,0.01,0.01],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0],
+       ode=ode15
+   ))
+
+   # -----------------------------------------------------
+   # Model 16: SubInh + Inaktivacija (S, ES, P, ESS, Eact)
+   # -----------------------------------------------------
+   def ode16(t, y, p, E0):
+       S, ES, P, ESS, Eact = y
+       k1, km1, k2, k3, km3, kInact = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); ESS=max(ESS,0.0); Eact=max(Eact,0.0)
+
+       E_free = max(Eact - ES - ESS, 0.0)
+
+       v_bind = k1*E_free*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+
+       v_inh_f = k3*ES*S
+       v_inh_r = km3*ESS
+
+       v_inact = kInact*E_free
+
+       dS    = -v_bind + v_diss - v_inh_f + v_inh_r
+       dES   =  v_bind - v_diss - v_cat - v_inh_f + v_inh_r
+       dP    =  v_cat
+       dESS  =  v_inh_f - v_inh_r
+       dEact = -v_inact
+       return [dS,dES,dP,dESS,dEact]
+
+   models.append(ModelDef(
+       id=16, name="SubInh + Inaktivacija",
+       params=["k1","k-1","k2","k3","k-3","kInact"],
+       p0=[10,10,20,0.01,0.01,0.001],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,E0],
+       ode=ode16
+   ))
+
+   # -----------------------------------------------------
+   # Model 17: ProdInh + Inaktivacija (S, ES, P, EP, Eact)
+   # -----------------------------------------------------
+   def ode17(t, y, p, E0):
+       S, ES, P, EP, Eact = y
+       k1, km1, k2, kP1, kPm1, kInact = p
+       if CLIP_STATE_NONNEG:
+           S=max(S,0.0); ES=max(ES,0.0); P=max(P,0.0); EP=max(EP,0.0); Eact=max(Eact,0.0)
+
+       E_free = max(Eact - ES - EP, 0.0)
+
+       v_bind = k1*E_free*S
+       v_diss = km1*ES
+       v_cat  = k2*ES
+
+       vP_f = kP1*E_free*P
+       vP_r = kPm1*EP
+
+       v_inact = kInact*E_free
+
+       dS    = -v_bind + v_diss
+       dES   =  v_bind - v_diss - v_cat
+       dP    =  v_cat - vP_f + vP_r
+       dEP   =  vP_f - vP_r
+       dEact = -v_inact
+       return [dS,dES,dP,dEP,dEact]
+
+   models.append(ModelDef(
+       id=17, name="ProdInh + Inaktivacija",
+       params=["k1","k-1","k2","kP1","kP-1","kInact"],
+       p0=[10,10,20,0.01,0.01,0.001],
+       y0=lambda S0_eff, E0: [S0_eff,0.0,0.0,0.0,E0],
+       ode=ode17
+   ))
+
+   return models
+
+
+MODELS = get_model_definitions()
+
+
+# =========================================================
+# 4) SIMULACIJA ODE
+# =========================================================
+
+def simulate_model(model: ModelDef, t_eval: np.ndarray, S0_eff: float, E0: float, k_params: np.ndarray) -> np.ndarray:
+   """
+   Vrne solY: (n_time, n_states)
+   """
+   y0 = model.y0(S0_eff, E0)
+   t0 = float(np.min(t_eval))
+   t1 = float(np.max(t_eval))
+   if t1 <= t0:
+       raise ValueError("Časovni vektor mora imeti vsaj 2 različni vrednosti.")
+
+   def rhs(t, y):
+       return model.ode(t, y, k_params, E0)
+
+   sol = solve_ivp(
+       rhs,
+       (t0, t1),
+       y0,
+       t_eval=t_eval,
+       method=IVP_METHOD,
+       rtol=IVP_RTOL,
+       atol=IVP_ATOL
+   )
+   if (not sol.success) or (sol.y is None):
+       raise RuntimeError("solve_ivp ni uspel.")
+   return sol.y.T
+
+
+# =========================================================
+# 5) LINEARNI SIGNALNI DEL: LLS baseline/alpha/beta
+# =========================================================
+
+def build_design_matrix(model: ModelDef, solY: np.ndarray, S0_eff: float) -> Tuple[np.ndarray, np.ndarray]:
+   """
+   X = [1, dS, sec] kjer:
+     dS = (S0_eff - S(t)) clipped >=0
+     sec = sekundarna komponenta, če obstaja (solY[:, secondary_index])
+
+   Vrne:
+     X (n x p), columns_names (list)
+   """
+   S_t = solY[:, 0]
+   dS = (S0_eff - S_t)
+   dS = np.maximum(dS, 0.0)
+
+   cols = [np.ones_like(dS), dS]
+   names = ["baseline", "alpha"]
+
+   if model.has_secondary and (model.secondary_index is not None):
+       sec = solY[:, model.secondary_index]
+       cols.append(sec)
+       names.append("beta")
+
+   X = np.vstack(cols).T
+   return X, np.array(names, dtype=object)
+
+
+def solve_linear_coeffs(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+   """
+   theta = argmin ||X theta - y||^2 (LLS)
+   """
+   # robustna varnost: če je X degeneriran, lstsq bo vseeno dal rešitev,
+   # ampak SSR bo slab / fit bo slab.
+   theta, *_ = np.linalg.lstsq(X, y, rcond=None)
+   return theta
+
+
+def predict_signal_from_theta(X: np.ndarray, theta: np.ndarray) -> np.ndarray:
+   return X @ theta
+
+
+# =========================================================
+# 6) NELINEARNI RESIDUALI: fitamo samo S0_eff + kinetiko
+# =========================================================
+
+def unpack_nonlinear_params(x: np.ndarray, model: ModelDef) -> Tuple[float, np.ndarray]:
+   """
+   x = [S0_eff, k_params...]
+   """
+   S0_eff = float(x[0])
+   k = np.array(x[1:], dtype=float)
+   return S0_eff, k
+
+
+def residuals_nonlinear(x: np.ndarray, t_data: np.ndarray, y_data: np.ndarray, model: ModelDef, S0_input: float, E0: float) -> np.ndarray:
+   """
+   - simulacija ODE
+   - izračun baseline/alpha/beta z LLS
+   - residual = y_pred - y_data
+   """
+   try:
+       S0_eff, k = unpack_nonlinear_params(x, model)
+       S0_eff = max(S0_eff, 0.0)
+       k = safe_pos(k)
+
+       solY = simulate_model(model, t_data, S0_eff, E0, k)
+       X, _ = build_design_matrix(model, solY, S0_eff)
+       theta = solve_linear_coeffs(X, y_data)
+       y_pred = predict_signal_from_theta(X, theta)
+       return (y_pred - y_data)
+   except:
+       return np.ones_like(y_data, dtype=float) * BIG_FAIL
+
+
+# =========================================================
+# 7) INICIALIZACIJA + BOUNDS za nelinearni fit
+# =========================================================
+
+def initial_guess_and_bounds(model: ModelDef, t: np.ndarray, y: np.ndarray, S0_input: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+   """
+   Vrne:
+     x0 = [S0_eff, k_params...]
+     lb, ub (same length)
+   """
+   n_k = len(model.params)
+
+   # S0_eff = S0_input
+   S0_eff0 = float(S0_input)
+
+   # kinetični start
+   k0 = np.array(model.p0, dtype=float)
+
+   # malo "smiselnega" starta: če je dy/dt velik, pričakuj večji k2
+   slope0 = robust_initial_slope(t, y, SLOPE_NPTS)
+   # groba alpha iz amplitude / S0
+   amp = float(np.percentile(y, 95) - np.percentile(y, 5))
+   alpha0 = amp / (max(S0_input, 1e-12))
+   if alpha0 <= 1e-12:
+       alpha0 = 1.0
+   v0 = max(slope0 / (alpha0 + 1e-12), 1e-9)  # poraba substrata
+   # kcat ~ v0 / E0; tukaj E0 ne poznamo (bo v main), zato samo rahlo "push"
+   # (ne preveč agresivno).
+   if n_k >= 3:
+       k0[2] = max(k0[2], 1.0)
+
+   x0 = np.concatenate([[S0_eff0], k0]).astype(float)
+
+   # bounds: S0_eff ozko okoli S0_input
+   S0_lb = max(S0_input*(1.0 - S0_REL_BOUNDS), S0_ABS_MIN)
+   S0_ub = max(S0_input*(1.0 + S0_REL_BOUNDS), S0_lb + 1e-12)
+
+   lb = np.concatenate([[S0_lb], np.zeros(n_k)]).astype(float)
+   ub = np.concatenate([[S0_ub], np.full(n_k, np.inf)]).astype(float)
+
+   return x0, lb, ub
+
+
+def perturb_start(x0: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+   """
+   Log-perturbacija k parametrov, rahlo tudi S0_eff.
+   """
+   x = x0.copy()
+   # S0_eff (index 0): rahlo multiplicativno
+   x[0] = float(x[0] * math.exp(rng.normal(0.0, 0.05)))
+   # k params: log perturb
+   for i in range(1, len(x)):
+       base = max(float(x[i]), 1e-12)
+       x[i] = float(base * math.exp(rng.normal(0.0, LOG_PERTURB_SIGMA)))
+   return x
+
+
+# =========================================================
+# 8) IZPELJANI PARAMETRI (interpretacija)
+# =========================================================
+
+def derived_params(model: ModelDef, p: np.ndarray, E0: float) -> Dict[str, float]:
+   mid = model.id
+   d: Dict[str, float] = {}
+
+   def mm_derived(k1, km1, k2, Etot):
+       Km = (km1 + k2)/(k1 + 1e-12)
+       Vmax = k2*Etot
+       kcat = k2
+       return Vmax, Km, kcat
+
+   if mid == 1:
+       k1, km1, k2 = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       d.update(Vmax=Vmax, Km=Km, kcat=kcat)
+
+   elif mid == 2:
+       k1, km1, k2, k3, km3 = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Ki = km3/(k3 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Ki=Ki, kcat=kcat)
+
+   elif mid == 3:
+       k1, km1, k2, k3, km3, k4 = p
+       Vmax1, Km1, kcat1 = mm_derived(k1, km1, k2, E0/2)
+       Vmax2, Km2, kcat2 = mm_derived(k3, km3, k4, E0/2)
+       d.update(Vmax1=Vmax1, Km1=Km1, kcat1=kcat1, Vmax2=Vmax2, Km2=Km2, kcat2=kcat2)
+
+   elif mid == 4:
+       k1, km1, k2, kPD = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       d.update(Vmax=Vmax, Km=Km, kcat=kcat, kPD=kPD)
+
+   elif mid == 5:
+       k1, km1, k2, kP1, kPm1 = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Kp = kPm1/(kP1 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Kp=Kp, kcat=kcat)
+
+   elif mid == 6:
+       k1, km1, k2, k3, km3, k4, kP1, kPm1, kP2, kPm2 = p
+       Vmax1, Km1, kcat1 = mm_derived(k1, km1, k2, E0/2)
+       Vmax2, Km2, kcat2 = mm_derived(k3, km3, k4, E0/2)
+       Kp1 = kPm1/(kP1 + 1e-12)
+       Kp2 = kPm2/(kP2 + 1e-12)
+       d.update(Vmax1=Vmax1, Km1=Km1, kcat1=kcat1, Vmax2=Vmax2, Km2=Km2, kcat2=kcat2, Kp1=Kp1, Kp2=Kp2)
+
+   elif mid == 7:
+       k1, km1, k2, k3, km3, kP1, kPm1 = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Ki = km3/(k3 + 1e-12)
+       Kp = kPm1/(kP1 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Ki=Ki, Kp=Kp, kcat=kcat)
+
+   elif mid == 8:
+       k1, km1, k2, k3, km3, kPD = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Ki = km3/(k3 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Ki=Ki, kPD=kPD, kcat=kcat)
+
+   elif mid == 9:
+       k1, km1, k2, k3, km3, k4, kPD = p
+       Vmax1, Km1, kcat1 = mm_derived(k1, km1, k2, E0/2)
+       Vmax2, Km2, kcat2 = mm_derived(k3, km3, k4, E0/2)
+       d.update(Vmax1=Vmax1, Km1=Km1, kcat1=kcat1, Vmax2=Vmax2, Km2=Km2, kcat2=kcat2, kPD=kPD)
+
+   elif mid == 10:
+       k1, km1, k2, k3, km3, k4, k5, km5, k6, km6 = p
+       Vmax1, Km1, kcat1 = mm_derived(k1, km1, k2, E0/2)
+       Vmax2, Km2, kcat2 = mm_derived(k3, km3, k4, E0/2)
+       Ki1 = km5/(k5 + 1e-12)
+       Ki2 = km6/(k6 + 1e-12)
+       d.update(Vmax1=Vmax1, Km1=Km1, Ki1=Ki1, kcat1=kcat1, Vmax2=Vmax2, Km2=Km2, Ki2=Ki2, kcat2=kcat2)
+
+   elif mid == 11:
+       k1, km1, k2, kInact = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       d.update(Vmax=Vmax, Km=Km, kcat=kcat, kInact=kInact)
+
+   elif mid == 12:
+       k1, km1, k2, kP1, kPm1, kPD = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Kp = kPm1/(kP1 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Kp=Kp, kPD=kPD, kcat=kcat)
+
+   elif mid == 13:
+       k1, km1, k2, k3, km3, k4, k5, km5 = p
+       Vmax1, Km1, kcat1 = mm_derived(k1, km1, k2, E0/2)
+       Vmax2, Km2, kcat2 = mm_derived(k3, km3, k4, E0/2)
+       Ki2 = km5/(k5 + 1e-12)
+       d.update(Vmax1=Vmax1, Km1=Km1, kcat1=kcat1, Vmax2=Vmax2, Km2=Km2, Ki2=Ki2, kcat2=kcat2)
+
+   elif mid == 14:
+       k1, km1, k2, k3, km3, k4 = p
+       Vmax1, Km1, kcat1 = mm_derived(k1, km1, k2, E0)
+       Vmax2, Km2, kcat2 = mm_derived(k3, km3, k4, E0/5.0)
+       d.update(Vmax1=Vmax1, Km1=Km1, kcat1=kcat1, Vmax2=Vmax2, Km2=Km2, kcat2=kcat2)
+
+   elif mid == 15:
+       k1, km1, k2, kP1, kPm1 = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Kp = kPm1/(kP1 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Kp=Kp, kcat=kcat)
+
+   elif mid == 16:
+       k1, km1, k2, k3, km3, kInact = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Ki = km3/(k3 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Ki=Ki, kInact=kInact, kcat=kcat)
+
+   elif mid == 17:
+       k1, km1, k2, kP1, kPm1, kInact = p
+       Vmax, Km, kcat = mm_derived(k1, km1, k2, E0)
+       Kp = kPm1/(kP1 + 1e-12)
+       d.update(Vmax=Vmax, Km=Km, Kp=Kp, kInact=kInact, kcat=kcat)
+
+   return d
+
+
+# =========================================================
+# 9) FIT PIPELINE: stage1 -> stage2 -> restarts
+# =========================================================
+
+def run_fit_stage(
+   x0: np.ndarray,
+   lb: np.ndarray,
+   ub: np.ndarray,
+   t_data: np.ndarray,
+   y_data: np.ndarray,
+   model: ModelDef,
+   S0_input: float,
+   E0: float,
+   loss: str,
+   f_scale: float,
+   max_nfev: int
+):
+   return least_squares(
+       residuals_nonlinear,
+       x0=x0,
+       bounds=(lb, ub),
+       args=(t_data, y_data, model, S0_input, E0),
+       loss=loss,
+       f_scale=f_scale,
+       max_nfev=max_nfev,
+       xtol=XTOL,
+       ftol=FTOL,
+       gtol=GTOL,
+       verbose=0
+   )
+
+
+def fit_one_model(
+   model: ModelDef,
+   t_data: np.ndarray,
+   y_data: np.ndarray,
+   S0_input: float,
+   E0: float,
+   rng: np.random.Generator
+) -> Tuple[str, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], int]:
+   """
+   Vrne:
+     status, x_best, theta_best, y_fit_best, resid_best, total_nfev
+   """
+   x0, lb, ub = initial_guess_and_bounds(model, t_data, y_data, S0_input)
+
+   # multi-start stage1
+   best_res = None
+   best_ssr = np.inf
+   total_nfev = 0
+
+   starts = [x0.copy()]
+   for _ in range(N_STARTS - 1):
+       starts.append(perturb_start(x0, rng))
+
+   for s in starts:
+       # clamp inside bounds (posebej S0)
+       s = np.minimum(np.maximum(s, lb), ub)
+
+       try:
+           res1 = run_fit_stage(
+               s, lb, ub, t_data, y_data, model, S0_input, E0,
+               loss=LOSS_STAGE1, f_scale=F_SCALE_STAGE1, max_nfev=MAX_NFEV_STAGE1
+           )
+           total_nfev += int(getattr(res1, "nfev", 0))
+       except:
+           continue
+
+       ssr1 = float(np.sum(res1.fun**2))
+       if ssr1 < best_ssr and res1.success and np.all(np.isfinite(res1.x)):
+           best_ssr = ssr1
+           best_res = res1
+
+   if best_res is None:
+       return "FAIL", None, None, None, None, total_nfev
+
+   # stage2 (linear loss) from best stage1
+   try:
+       res2 = run_fit_stage(
+           best_res.x, lb, ub, t_data, y_data, model, S0_input, E0,
+           loss=LOSS_STAGE2, f_scale=F_SCALE_STAGE2, max_nfev=MAX_NFEV_STAGE2
+       )
+       total_nfev += int(getattr(res2, "nfev", 0))
+   except:
+       res2 = best_res
+
+   if (not res2.success) or (res2.x is None) or np.any(~np.isfinite(res2.x)):
+       res2 = best_res
+
+   # restarts
+   x_best = res2.x.copy()
+   for _ in range(N_RESTARTS):
+       try:
+           resR = run_fit_stage(
+               x_best, lb, ub, t_data, y_data, model, S0_input, E0,
+               loss=LOSS_STAGE2, f_scale=F_SCALE_STAGE2, max_nfev=MAX_NFEV_RESTART
+           )
+           total_nfev += int(getattr(resR, "nfev", 0))
+           ssrR = float(np.sum(resR.fun**2))
+           ssrB = float(np.sum(res2.fun**2))
+           if resR.success and ssrR <= ssrB and np.all(np.isfinite(resR.x)):
+               res2 = resR
+               x_best = resR.x.copy()
+       except:
+           pass
+
+   # rekonstruiraj theta in y_fit iz najboljšega x
+   try:
+       S0_eff, k = unpack_nonlinear_params(x_best, model)
+       S0_eff = max(S0_eff, 0.0)
+       k = safe_pos(k)
+       solY = simulate_model(model, t_data, S0_eff, E0, k)
+       X, _ = build_design_matrix(model, solY, S0_eff)
+       theta = solve_linear_coeffs(X, y_data)
+       y_fit = predict_signal_from_theta(X, theta)
+       resid = y_fit - y_data
+       return "OK", x_best, theta, y_fit, resid, total_nfev
+   except:
+       return "FAIL", None, None, None, None, total_nfev
+
+
+# =========================================================
+# 10) MAIN
+# =========================================================
+
+def main():
+   rng = np.random.default_rng(RANDOM_SEED)
+
+   root = tk.Tk()
+   root.withdraw()
+
+   print("Prosim, izberite datoteko z meritvami v pojavnem oknu...")
+   file_path = filedialog.askopenfilename(
+       filetypes=[("Data files", "*.txt *.csv"), ("All files", "*.*")]
+   )
+   if not file_path:
+       print("Ni izbrane datoteke. Izhod.")
+       return
+
+   file_dir = os.path.dirname(file_path)
+   base_name = os.path.splitext(os.path.basename(file_path))[0]
+
+   out_root = os.path.join(file_dir, base_name)
+   plots_dir = os.path.join(out_root, PLOTS_SUBDIR)
+   ensure_dir(plots_dir)
+
+   try:
+       t_data, y_data = read_xy_file(file_path)
+   except Exception as e:
+       print(f"Napaka pri branju datoteke: {e}")
+       return
+
+   # vnos S0 in E0
+   try:
+       s0_in = input(f"Vnesi začetno koncentracijo S [uM] (privzeto {DEFAULT_S0}): ").strip()
+       S0_input = float(s0_in) if s0_in else DEFAULT_S0
+   except:
+       S0_input = DEFAULT_S0
+
+   try:
+       e0_in = input(f"Vnesi koncentracijo encima E [uM] (privzeto {DEFAULT_E0}): ").strip()
+       E0 = float(e0_in) if e0_in else DEFAULT_E0
+   except:
+       E0 = DEFAULT_E0
+
+   print("\n============================================================")
+   print(f"Analiziram: {base_name}")
+   print(f"S0_input = {S0_input} uM")
+   print(f"E0       = {E0} uM")
+   print(f"S0_eff bounds = ±{100*S0_REL_BOUNDS:.1f}%")
+   print(f"N_STARTS={N_STARTS}, N_RESTARTS={N_RESTARTS}")
+   print("Signal: y = baseline + alpha*(S0_eff - S(t)) (+ beta*secondary)")
+   print("============================================================\n")
+
+   summary = []  # (id, name, AICc, status, nfev, R2, SSR, x_best, theta, derived, png)
+
+   for model in MODELS:
+       print(f"--- Fitanje Model {model.id}: {model.name} ---")
+       t0 = time.time()
+
+       status, x_best, theta, y_fit, resid, total_nfev = fit_one_model(
+           model, t_data, y_data, S0_input, E0, rng
+       )
+
+       elapsed = time.time() - t0
+
+       if status != "OK" or x_best is None or theta is None or y_fit is None:
+           print(f"  *** FIT FAILED *** (time={elapsed:.1f}s)\n")
+           summary.append((model.id, model.name, np.inf, "FAIL", total_nfev, 0.0, np.inf, None, None, {}, None))
+           continue
+
+       # interpretacija parametrov
+       S0_eff, k_fit = unpack_nonlinear_params(x_best, model)
+       S0_eff = float(S0_eff)
+       k_fit = safe_pos(k_fit)
+
+       d = derived_params(model, k_fit, E0)
+
+       # št. parametrov za AICc:
+       # nelinearni = 1 + n_k, linearni = 2 (+1 če beta)
+       n_nonlin = 1 + len(model.params)
+       n_lin = 2 + (1 if model.has_secondary else 0)
+       n_params_total = n_nonlin + n_lin
+
+       r2, ssr, aic, aicc = fit_quality(y_data, y_fit, n_params_total)
+
+       # razpakiraj linearne koeficiente
+       # theta: [baseline, alpha] ali [baseline, alpha, beta]
+       baseline = float(theta[0])
+       alpha = float(theta[1])
+       beta = float(theta[2]) if (model.has_secondary and len(theta) > 2) else None
+
+       # izpis
+       print(f"  Status: OK (time={elapsed:.1f}s)")
+       print(f"  AICc: {aicc:.2f}")
+       print(f"  SSR : {ssr:.6g}")
+       print(f"  R2  : {r2:.6f}")
+       print(f"  nfev: {total_nfev}")
+       print(f"  S0_eff: {S0_eff:.6g}")
+       print(f"  baseline: {baseline:.6g}")
+       print(f"  alpha   : {alpha:.6g}")
+       if beta is not None:
+           print(f"  beta    : {beta:.6g}")
+
+       preferred = ["Vmax","Km","Ki","Kp","kcat",
+                    "Vmax1","Km1","Ki1","Kp1","kcat1",
+                    "Vmax2","Km2","Ki2","Kp2","kcat2",
+                    "kPD","kInact"]
+       printed = set()
+       for k in preferred:
+           if k in d:
+               print(f"  {k}: {d[k]:.6g}")
+               printed.add(k)
+       for k in d:
+           if k not in printed:
+               try:
+                   print(f"  {k}: {float(d[k]):.6g}")
+               except:
+                   print(f"  {k}: {d[k]}")
+
+       # graf
+       info_txt = (
+           f"Status: OK\n"
+           f"time: {elapsed:.1f}s\n"
+           f"nfev: {total_nfev}\n"
+           f"AICc: {aicc:.2f}\n"
+           f"R²: {r2:.6f}\n"
+           f"SSR: {ssr:.3g}\n"
+           f"S0_eff: {S0_eff:.6g}\n"
+           f"baseline: {baseline:.6g}\n"
+           f"alpha: {alpha:.6g}\n"
+       )
+       if beta is not None:
+           info_txt += f"beta: {beta:.6g}\n"
+
+       out_png = os.path.join(plots_dir, f"{model.id}_{base_name}_fitted.png")
+       plot_fit_with_residuals(t_data, y_data, y_fit, model.id, model.name, info_txt, out_png)
+
+       print(f"  -> Graf shranjen: {os.path.basename(out_png)}\n")
+
+       summary.append((model.id, model.name, aicc, "OK", total_nfev, r2, ssr, x_best, theta, d, out_png))
+
+   # ranking
+   print("\n" + "="*70)
+   print("POVZETEK ANALIZE (urejeno po AICc)")
+   print("="*70)
+
+   summary_sorted = sorted(summary, key=lambda x: x[2])
+   print(f"{'Rank':<5} {'Model':<30} {'AICc':<12} {'Status':<8} {'nfev':<8} {'R2'}")
+
+   for i, s in enumerate(summary_sorted, start=1):
+       mid, name, aicc, status, nfev, r2, ssr, x_best, theta, d, png = s
+       if np.isinf(aicc) or status != "OK":
+           print(f"{i:<5} {name:<30} {'-':<12} {status:<8} {nfev:<8} {'-'}")
+       else:
+           mark = " <<< NAJBOLJŠI MODEL" if i == 1 else ""
+           print(f"{i:<5} {name:<30} {aicc:<12.2f} {status:<8} {nfev:<8} {r2:.6f}{mark}")
+
+   best = summary_sorted[0]
+   mid, name, aicc, status, nfev, r2, ssr, x_best, theta, d, png = best
+
+   print("\n" + "-"*70)
+   print(f"PODROBNOSTI ZMAGOVALCA: {name} (Model {mid})")
+   print("-"*70)
+
+   if status != "OK" or np.isinf(aicc) or x_best is None or theta is None:
+       print("Zmagovalec je 'FAIL' (vsi modeli so padli) - preveri podatke ali začetne ocene.")
+   else:
+       model_def = next(m for m in MODELS if m.id == mid)
+       S0_eff, k_fit = unpack_nonlinear_params(x_best, model_def)
+       k_fit = safe_pos(k_fit)
+
+       baseline = float(theta[0])
+       alpha = float(theta[1])
+       beta = float(theta[2]) if (model_def.has_secondary and len(theta) > 2) else None
+
+       print(f"AICc: {aicc:.2f}")
+       print(f"SSR : {ssr:.6g}")
+       print(f"R2  : {r2:.6f}")
+       print(f"nfev: {nfev}")
+
+       print(f"\nS0_eff  : {float(S0_eff):.6g}")
+       print(f"baseline: {baseline:.6g}")
+       print(f"alpha   : {alpha:.6g}")
+       if beta is not None:
+           print(f"beta    : {beta:.6g}")
+
+       print("\nMikro-parametri (fitted):")
+       for pname, val in zip(model_def.params, k_fit):
+           print(f"  {pname}: {float(val):.6g}")
+
+       print("\nIzpeljani parametri:")
+       for k, v in d.items():
+           try:
+               print(f"  {k}: {float(v):.6g}")
+           except:
+               print(f"  {k}: {v}")
+
+       print(f"\nGraf: {png}")
+
+   input("\nPritisni Enter za izhod...")
+
+
+if __name__ == "__main__":
+   main()
